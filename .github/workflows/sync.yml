@@ -1,0 +1,58 @@
+name: sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: 'json file'
+        required: true
+        default: 'data/m4.json'
+      limit:
+        description: 'limit'
+        required: false
+        default: '0'
+        type: string
+      parts:
+        description: 'parts'
+        required: false
+        default: '[0]'
+        type: string
+      count:
+        description: 'count'
+        required: false
+        default: '1'
+        type: string
+      check:
+        description: 'check'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        part: ${{ fromJSON(inputs.parts) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: deps
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade pip huggingface_hub requests
+      - name: run
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: VoiceOfML/MZDBL-Library
+          COMMIT_PREFIX: MZDBL 视频补全
+          DRY_RUN: ${{ inputs.check }}
+        run: python -u runner.py --manifest "${{ inputs.job }}" --limit "${{ inputs.limit }}" --shard-index "${{ matrix.part }}" --shard-count "${{ inputs.count }}"
