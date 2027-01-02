@@ -1,1 +1,1 @@
-{"batch": "testyk", "items": [{"title": "test youku", "year": "", "bvid": "", "dst": "视频/其他/test_youku.mp4", "source": "ytdlp", "url": "https://v.youku.com/v_show/id_XNDc0MTQwNTEwNA==.html", "qn": 64}]}
+{"batch": "testyt2", "items": [{"title": "test yt", "year": "", "bvid": "", "dst": "视频/其他/test_ytdlp.mp4", "source": "ytdlp", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "qn": 64}, {"title": "test dm", "year": "", "bvid": "", "dst": "视频/其他/test_dm.mp4", "source": "ytdlp", "url": "https://www.dailymotion.com/video/x5ik2wi", "qn": 64}]}
