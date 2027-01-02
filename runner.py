@@ -2,7 +2,7 @@
 """VOMEDIA video relay: Bilibili/IA manifest -> download on Actions -> upload to HF VOMEDIA.
 No media committed to GitHub; no artifacts. One target repo: VoiceOfML/VOMEDIA.
 """
-import argparse, json, os, random, re, shutil, subprocess, sys, time
+import argparse, json, os, random, re, shutil, subprocess, sys, time, urllib.parse
 from pathlib import Path
 import requests
 from huggingface_hub import CommitOperationAdd, HfApi
@@ -198,6 +198,117 @@ class Bili:
                 'cid': cids[0], 'pages': len(pages), 'page_cids': cids}
 
 
+def _valid_header(path):
+    head = open(path, 'rb').read(16)
+    if not head:
+        return False
+    if b'ftyp' in head or head.startswith(b'\x1aE\xdf\xa3'):
+        return True
+    if head[:3] == b'ID3' or head[:2] in (b'\xff\xfb', b'\xff\xf3'):
+        return True
+    if head[:4] == b'OggS' or head[:4] == b'RIFF' or head[:4] == b'FLV' or head[:4] == b'\x1a\x45\xdf\xa3':
+        return True
+    return False
+
+
+def download_direct(url, out_path, bili):
+    if not url:
+        raise RuntimeError('direct source missing url')
+    tmp = str(out_path) + '.part'
+    last_err = None
+    for attempt in range(10):
+        try:
+            cur = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+            h = {'User-Agent': UA, 'Accept': '*/*', 'Referer': 'https://www.bilibili.com/'}
+            if cur > 0:
+                h['Range'] = 'bytes=%d-' % cur
+            kw = {}
+            if bili is not None:
+                r = bili.s.get(url, headers=h, stream=True, timeout=(20, 300), allow_redirects=True)
+                close_cm = r
+            else:
+                import requests as _rq
+                r = _rq.get(url, headers=h, stream=True, timeout=(20, 300), allow_redirects=True)
+                close_cm = r
+            with close_cm as r:
+                if r.status_code == 416 and cur > 0:
+                    break
+                if r.status_code not in (200, 206):
+                    raise RuntimeError('HTTP %s' % r.status_code)
+                if r.status_code == 200 and cur > 0:
+                    cur = 0
+                mode = 'ab' if cur > 0 else 'wb'
+                total = cur
+                with open(tmp, mode) as f:
+                    for chunk in r.iter_content(1024 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk); total += len(chunk)
+                cl = r.headers.get('Content-Length')
+                if cl and cl.isdigit() and attempt < 3:
+                    expect = int(cl) + cur if r.status_code == 206 else int(cl)
+                    if total < expect - max(1024 * 1024, expect * 0.01):
+                        raise RuntimeError('short read %d / %d' % (total, expect))
+            break
+        except Exception as e:
+            last_err = e
+            log('DIRECT_RETRY', attempt, repr(e)[:180], 'have', os.path.getsize(tmp) if os.path.exists(tmp) else 0)
+            if attempt < 9:
+                time.sleep(min(3 + attempt * 2, 15))
+    else:
+        raise RuntimeError('direct download failed: %s' % repr(last_err)[:200])
+    if not os.path.exists(tmp):
+        raise RuntimeError('no temp file after download')
+    if not _valid_header(tmp):
+        head = open(tmp, 'rb').read(12)
+        raise RuntimeError('not video header %r' % head)
+    os.replace(tmp, out_path)
+    total = os.path.getsize(out_path)
+    if total < 1024:
+        raise RuntimeError('file too small %d' % total)
+    return {'dur_api': None, 'quality': None, 'size': total, 'vtitle': 'direct', 'cid': None}
+
+
+def download_ytdlp(url, out_path):
+    ytdlp = shutil.which('yt-dlp') or shutil.which('youtube-dl')
+    if not ytdlp:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'yt-dlp'], timeout=300, check=False)
+        ytdlp = shutil.which('yt-dlp')
+    if not ytdlp:
+        raise RuntimeError('yt-dlp not available')
+    last_err = None
+    for attempt in range(3):
+        try:
+            cmd = [ytdlp, '-f', 'mp4/best', '--no-part', '--no-playlist', '--retries', '5', '--fragment-retries', '5',
+                   '--socket-timeout', '30', '-o', str(out_path) + '.ytdl', url]
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5400)
+            if r.returncode != 0:
+                raise RuntimeError('yt-dlp rc=%s %s' % (r.returncode, r.stderr.decode('utf-8', 'replace')[-300:]))
+            break
+        except Exception as e:
+            last_err = e
+            log('YTDLP_RETRY', attempt, repr(e)[:200])
+            time.sleep(5 + attempt * 5)
+    else:
+        raise RuntimeError('yt-dlp failed: %s' % repr(last_err)[:200])
+    # find produced file
+    cand = None
+    for ext in ('.ytdl', '.ytdl.mp4', '.mp4', ''):
+        p = str(out_path) + ext if ext else str(out_path)
+        if os.path.exists(p) and os.path.getsize(p) > 1024:
+            cand = p; break
+    if not cand:
+        raise RuntimeError('yt-dlp produced no file')
+    if cand != str(out_path):
+        os.replace(cand, str(out_path))
+    if not _valid_header(out_path):
+        head = open(out_path, 'rb').read(12)
+        raise RuntimeError('yt-dlp output bad header %r' % head)
+    total = os.path.getsize(out_path)
+    return {'dur_api': None, 'quality': None, 'size': total, 'vtitle': 'ytdlp', 'cid': None}
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--manifest', required=True)
@@ -234,10 +345,16 @@ def main():
             results.append({'title':title,'year':year,'bvid':bvid,'dst':dst,'status':'skip_exists'})
             continue
         try:
-            if it.get('source','bilibili') != 'bilibili':
-                raise RuntimeError('only bilibili source implemented here')
             local = tmpdir / ('%03d.mp4' % idx)
-            meta = bili.download(bvid, local, qn=int(it.get('qn') or os.environ.get('VIDEO_QN','80')))
+            source = it.get('source', 'bilibili')
+            if source == 'bilibili':
+                meta = bili.download(bvid, local, qn=int(it.get('qn') or os.environ.get('VIDEO_QN','80')))
+            elif source == 'direct':
+                meta = download_direct(it.get('url'), local, bili)
+            elif source in ('youtube', 'ytdlp', 'dailymotion'):
+                meta = download_ytdlp(it.get('url') or bvid, local)
+            else:
+                raise RuntimeError('unsupported source %r' % source)
             dur = ffprobe_dur(local)
             if dur:
                 meta['dur_ffprobe'] = dur
