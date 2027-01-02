@@ -280,7 +280,8 @@ def download_ytdlp(url, out_path):
     for attempt in range(3):
         try:
             cmd = [ytdlp, '-f', 'mp4/best', '--no-part', '--no-playlist', '--retries', '5', '--fragment-retries', '5',
-                   '--socket-timeout', '30', '-o', str(out_path) + '.ytdl', url]
+                   '--socket-timeout', '30', '--extractor-args', 'youtube:player_client=android,ios,tv_embedded,web_safari',
+                   '-o', str(out_path) + '.ytdl', url]
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5400)
             if r.returncode != 0:
                 raise RuntimeError('yt-dlp rc=%s %s' % (r.returncode, r.stderr.decode('utf-8', 'replace')[-300:]))
